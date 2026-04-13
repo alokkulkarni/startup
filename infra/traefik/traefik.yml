@@ -1,35 +1,71 @@
 api:
   dashboard: true
-  insecure: true
+  # Remove insecure: true — dashboard is accessible only via the secure entrypoint
+  insecure: false
 
 log:
   level: INFO
 
 ping: {}
 
-accessLog: {}
+accessLog:
+  format: json
+  fields:
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+        X-Request-ID: keep
 
 entryPoints:
   web:
     address: ":80"
+    # Redirect all HTTP → HTTPS
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+
   websecure:
     address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+      # Global middlewares applied to all HTTPS routes
+      middlewares:
+        - security-headers@file
+        - compress@file
+
+# ── TLS / Let's Encrypt ───────────────────────────────────────────────────────
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: ${ACME_EMAIL:-admin@forge.ai}
+      storage: /etc/traefik/certs/acme.json
+      httpChallenge:
+        entryPoint: web
 
 providers:
   file:
     filename: /etc/traefik/routes.yml
     watch: false
   docker:
-    # Connect via socket proxy (avoids macOS Docker Desktop socket issues and
-    # limits Traefik to only CONTAINERS+NETWORKS API access — not full Docker).
     endpoint: "tcp://socket-proxy:2375"
-    # Dynamically route to preview containers by their forge.preview label.
-    # Only containers with traefik.enable=true are exposed — all other forge
-    # services (api, web, postgres, etc.) are unaffected.
     exposedByDefault: false
     network: forge_forge_network
     watch: true
 
+# ── Timeouts ──────────────────────────────────────────────────────────────────
+serversTransport:
+  forwardingTimeouts:
+    dialTimeout: 10s
+    responseHeaderTimeout: 30s
+    # SSE streaming routes need longer write timeout
+    idleConnTimeout: 90s
+
+# ── Metrics ───────────────────────────────────────────────────────────────────
 metrics:
   prometheus:
-    entryPoint: web
+    entryPoint: websecure

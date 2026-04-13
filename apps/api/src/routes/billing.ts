@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import type Stripe from 'stripe'
 import { z } from 'zod'
-import { subscriptions, workspaceMembers } from '../db/schema.js'
+import { subscriptions, workspaceMembers, stripeWebhookEvents } from '../db/schema.js'
 import { requireAuth } from '../middleware/auth.js'
 import {
   getStripeClient,
@@ -127,7 +127,7 @@ export async function billingRoutes(app: FastifyInstance) {
     },
   )
 
-  // POST /billing/webhook — Stripe webhook (no auth, raw body)
+  // POST /billing/webhook — Stripe webhook (no auth, raw body, always verified)
   app.post('/billing/webhook', async (request, reply) => {
     const sig = request.headers['stripe-signature']
     if (!sig) {
@@ -135,22 +135,60 @@ export async function billingRoutes(app: FastifyInstance) {
     }
 
     const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
-    let event: Stripe.Event
-
-    if (webhookSecret) {
-      const stripe = getStripeClient()
-      const rawBody = (request as any).rawBody ?? JSON.stringify(request.body)
-      try {
-        event = stripe.webhooks.constructEvent(rawBody, sig as string, webhookSecret)
-      } catch {
-        return reply.code(400).send({ error: 'Invalid webhook signature' })
-      }
-    } else {
-      // Dev/test: skip signature verification
-      event = request.body as Stripe.Event
+    if (!webhookSecret) {
+      app.log.error('[billing/webhook] STRIPE_WEBHOOK_SECRET is not set — rejecting webhook')
+      return reply.code(503).send({ error: 'Webhook secret not configured' })
     }
 
-    await processWebhookEvent(app.db, event)
+    let stripe: ReturnType<typeof getStripeClient>
+    try {
+      stripe = getStripeClient()
+    } catch {
+      return reply.code(503).send({ error: 'Stripe not configured' })
+    }
+
+    // rawBody is captured by the addContentTypeParser in server.ts
+    const rawBody = (request as any).rawBody
+    if (!rawBody) {
+      app.log.error('[billing/webhook] rawBody missing — cannot verify Stripe signature')
+      return reply.code(400).send({ error: 'Raw body unavailable — signature cannot be verified' })
+    }
+
+    let event: Stripe.Event
+    try {
+      event = stripe.webhooks.constructEvent(rawBody, sig as string, webhookSecret)
+    } catch (err: any) {
+      app.log.warn({ msg: '[billing/webhook] Signature verification failed', error: err.message })
+      return reply.code(400).send({ error: 'Invalid webhook signature' })
+    }
+
+    // ── Idempotency check ──────────────────────────────────────────────────
+    const existing = await app.db.query.stripeWebhookEvents.findFirst({
+      where: (e: any, { eq }: any) => eq(e.stripeEventId, event.id),
+    })
+    if (existing) {
+      app.log.info({ msg: '[billing/webhook] Duplicate event — skipping', eventId: event.id })
+      return reply.code(200).send({ received: true, duplicate: true })
+    }
+
+    try {
+      await processWebhookEvent(app.db, event)
+      await app.db.insert(stripeWebhookEvents).values({
+        stripeEventId: event.id,
+        eventType: event.type,
+        status: 'processed',
+      })
+    } catch (err: any) {
+      app.log.error({ msg: '[billing/webhook] Processing failed', eventId: event.id, error: err.message })
+      await app.db.insert(stripeWebhookEvents).values({
+        stripeEventId: event.id,
+        eventType: event.type,
+        status: 'failed',
+        errorMessage: err.message,
+      }).onConflictDoNothing()
+      return reply.code(500).send({ error: 'Webhook processing failed' })
+    }
+
     return reply.code(200).send({ received: true })
   })
 

@@ -1,11 +1,16 @@
 import fp from 'fastify-plugin'
-import { SignJWT, jwtVerify } from 'jose'
+import { decode } from '@auth/core/jwt'
 import type { FastifyRequest, FastifyReply } from 'fastify'
 
-const secret = () => new TextEncoder().encode(process.env.JWT_SECRET ?? 'forge-dev-secret-change-in-production')
-const ISSUER = 'forge'
-const AUDIENCE = 'forge-app'
-const EXPIRY = '30d'
+// Auth.js v5 uses AUTH_SECRET for JWT encryption. The API shares this secret
+// to decode sessions without requiring a DB lookup on every request.
+const AUTH_SECRET = process.env.AUTH_SECRET ?? process.env.JWT_SECRET ?? 'forge-dev-secret-change-in-production'
+
+// Cookie names used by Auth.js v5 (varies by HTTPS vs HTTP)
+const SESSION_COOKIE_NAMES = [
+  '__Secure-authjs.session-token', // HTTPS
+  'authjs.session-token',           // HTTP / dev
+]
 
 export interface AuthUser {
   id: string
@@ -18,7 +23,6 @@ export interface AuthUser {
 declare module 'fastify' {
   interface FastifyInstance {
     verifyAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>
-    signToken: (payload: AuthUser) => Promise<string>
   }
   interface FastifyRequest {
     user?: AuthUser
@@ -26,43 +30,69 @@ declare module 'fastify' {
 }
 
 export const authPlugin = fp(async app => {
-  app.decorate('signToken', async (payload: AuthUser): Promise<string> => {
-    return new SignJWT({ id: payload.id, email: payload.email, name: payload.name, plan: payload.plan, roles: payload.roles })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuer(ISSUER)
-      .setAudience(AUDIENCE)
-      .setIssuedAt()
-      .setExpirationTime(EXPIRY)
-      .sign(secret())
-  })
-
   app.decorate('verifyAuth', async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    let token: string | undefined
+    // 1. Try Bearer header first (service-to-service or mobile clients)
+    let rawToken: string | undefined
     const authHeader = request.headers.authorization
     if (authHeader?.startsWith('Bearer ')) {
-      token = authHeader.slice(7)
-    } else {
-      token = (request.cookies as any)?.forge_token
+      rawToken = authHeader.slice(7)
     }
 
-    if (!token) {
-      return reply.code(401).send({ success: false, error: { code: 'UNAUTHORIZED', message: 'Missing token' } })
+    // 2. Fall back to Auth.js session cookies
+    if (!rawToken) {
+      const cookies = (request.cookies as Record<string, string | undefined>) ?? {}
+      for (const name of SESSION_COOKIE_NAMES) {
+        if (cookies[name]) { rawToken = cookies[name]; break }
+      }
+    }
+
+    if (!rawToken) {
+      return reply.code(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Missing authentication token' },
+      })
     }
 
     try {
-      const { payload } = await jwtVerify(token, secret(), { issuer: ISSUER, audience: AUDIENCE })
+      // Auth.js v5 encrypts JWTs using the AUTH_SECRET as a JWE key.
+      // The salt is the cookie name (prefixed version for HTTPS, plain for HTTP).
+      // We try both salts to support dev (HTTP) and production (HTTPS) environments.
+      let payload: Record<string, unknown> | null = null
+
+      for (const salt of SESSION_COOKIE_NAMES) {
+        try {
+          payload = await decode({
+            token: rawToken,
+            secret: AUTH_SECRET,
+            salt,
+          }) as Record<string, unknown> | null
+          if (payload) break
+        } catch {
+          // Try next salt
+        }
+      }
+
+      if (!payload || !payload.id) {
+        return reply.code(401).send({
+          success: false,
+          error: { code: 'INVALID_TOKEN', message: 'Invalid or expired session' },
+        })
+      }
+
       request.user = {
         id: payload.id as string,
-        email: payload.email as string,
-        name: payload.name as string,
+        email: (payload.email as string) ?? '',
+        name: (payload.name as string) ?? '',
         plan: (payload.plan as string) ?? 'free',
         roles: (payload.roles as string[]) ?? [],
       }
     } catch (err: any) {
-      const code = err.code === 'ERR_JWT_EXPIRED' ? 'TOKEN_EXPIRED' : 'INVALID_TOKEN'
-      return reply.code(401).send({ success: false, error: { code, message: err.message } })
+      return reply.code(401).send({
+        success: false,
+        error: { code: 'INVALID_TOKEN', message: 'Session verification failed' },
+      })
     }
   })
 
-  app.log.info('JWT auth plugin ready')
+  app.log.info('Auth.js JWT verification plugin ready')
 })

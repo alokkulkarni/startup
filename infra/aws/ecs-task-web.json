@@ -1,0 +1,48 @@
+{
+  "family": "forge-web",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ForgeECSTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "web",
+      "image": "ghcr.io/YOUR_ORG/forge-web:latest",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 3000, "protocol": "tcp" }
+      ],
+      "environment": [
+        { "name": "NODE_ENV", "value": "production" },
+        { "name": "NEXT_PUBLIC_API_URL", "value": "https://your-domain.com/api" },
+        { "name": "API_URL", "value": "http://forge-api-internal:3001/api" }
+      ],
+      "secrets": [
+        { "name": "AUTH_SECRET",                        "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/auth-secret" },
+        { "name": "GITHUB_LOGIN_CLIENT_ID",             "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/github-login-client-id" },
+        { "name": "GITHUB_LOGIN_CLIENT_SECRET",         "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/github-login-client-secret" },
+        { "name": "GOOGLE_CLIENT_ID",                   "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/google-client-id" },
+        { "name": "GOOGLE_CLIENT_SECRET",               "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/google-client-secret" },
+        { "name": "NEXT_PUBLIC_SENTRY_DSN",             "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/sentry-dsn" },
+        { "name": "SENTRY_DSN",                         "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/sentry-dsn" },
+        { "name": "NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY", "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:forge/prod/stripe-publishable-key" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/forge/web",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "web"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "wget -qO- http://localhost:3000 || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      }
+    }
+  ]
+}

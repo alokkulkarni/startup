@@ -1,16 +1,14 @@
 'use client'
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { logout as authLogout } from '@/lib/auth'
-import { api } from '@/lib/api'
+import { createContext, useContext, useCallback, type ReactNode } from 'react'
+import { useSession, signOut as nextAuthSignOut } from 'next-auth/react'
 
 interface AuthUser {
   id: string
   email: string
   name: string
-  avatarUrl: string | null
+  image: string | null
   plan: string
-  emailVerified: boolean
 }
 
 interface AuthContextValue {
@@ -25,28 +23,29 @@ const AuthContext = createContext<AuthContextValue>({
 })
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [authenticated, setAuthenticated] = useState(false)
-  const ran = useRef(false)
+  const { data: session, status } = useSession()
 
-  useEffect(() => {
-    if (ran.current) return
-    ran.current = true
-
-    api.get<AuthUser>('/v1/users/me')
-      .then(res => {
-        if (res.data) {
-          setUser(res.data)
-          setAuthenticated(true)
-        }
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false))
+  const logout = useCallback(async () => {
+    await nextAuthSignOut({ callbackUrl: '/logged-out' })
   }, [])
 
+  const user: AuthUser | null = session?.user
+    ? {
+        id: session.user.id,
+        email: session.user.email ?? '',
+        name: session.user.name ?? '',
+        image: session.user.image ?? null,
+        plan: (session.user as any).plan ?? 'free',
+      }
+    : null
+
   return (
-    <AuthContext.Provider value={{ user, loading, authenticated, logout: authLogout }}>
+    <AuthContext.Provider value={{
+      user,
+      loading: status === 'loading',
+      authenticated: status === 'authenticated',
+      logout,
+    }}>
       {children}
     </AuthContext.Provider>
   )

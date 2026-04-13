@@ -1,11 +1,24 @@
 import type { FastifyRequest, FastifyReply } from 'fastify'
 
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer'
+export type SystemRole = 'admin'
 
 const ROLE_HIERARCHY: Record<WorkspaceRole, number> = {
   owner: 3,
   editor: 2,
   viewer: 1,
+}
+
+/** Require the user to be listed in ADMIN_EMAILS */
+export async function requireAdmin(request: FastifyRequest<any>, reply: FastifyReply): Promise<boolean> {
+  await (request.server as any).verifyAuth(request, reply)
+  if (!(request as any).user) return false
+  const adminEmails = (process.env.ADMIN_EMAILS ?? '').split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
+  if (!adminEmails.includes(((request as any).user.email ?? '').toLowerCase())) {
+    reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Admin access required' } })
+    return false
+  }
+  return true
 }
 
 export function canPerform(userRole: string, requiredRole: WorkspaceRole): boolean {

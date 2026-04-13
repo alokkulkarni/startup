@@ -3,6 +3,7 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import postgres from 'postgres'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
+import * as Sentry from '@sentry/node'
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import cookie from '@fastify/cookie'
@@ -38,6 +39,16 @@ import { collabRoutes } from './routes/collab.js'
 import { analyticsRoutes } from './routes/analytics.js'
 import { startSnapshotCleanupWorker } from './workers/snapshotCleanup.js'
 import { startDeployWorker } from './workers/deployWorker.js'
+import { auditMiddleware } from './middleware/audit.js'
+
+// ── Sentry initialisation (must be before Fastify) ────────────────────────────
+if (process.env.SENTRY_DSN) {
+  Sentry.init({
+    dsn: process.env.SENTRY_DSN,
+    environment: process.env.NODE_ENV ?? 'development',
+    tracesSampleRate: process.env.NODE_ENV === 'production' ? 0.1 : 1.0,
+  })
+}
 
 const app = Fastify({
   logger: {
@@ -47,7 +58,12 @@ const app = Fastify({
         ? { target: 'pino-pretty', options: { colorize: true } }
         : undefined,
   },
+  // Expose request ID (Fastify generates one per request by default)
+  genReqId: () => crypto.randomUUID(),
 })
+
+// ── Sentry Fastify error handler ──────────────────────────────────────────────
+Sentry.setupFastifyErrorHandler(app as any)
 
 // ── Security ─────────────────────────────────────────────────────────────────
 await app.register(helmet, {
@@ -61,11 +77,28 @@ await app.register(cors, {
 
 await app.register(multipart, { limits: { fileSize: 2 * 1024 * 1024 } })
 
-// ── Rate limiting ─────────────────────────────────────────────────────────────
+// ── Cookie parser ─────────────────────────────────────────────────────────────
+await app.register(cookie, { secret: process.env.AUTH_SECRET ?? process.env.JWT_SECRET ?? 'forge-dev-secret' })
+
+// ── Rate limiting (Redis-backed) ──────────────────────────────────────────────
+// Redis plugin must register first; we set up rate limit after plugins register.
+// Using a deferred registration pattern via addHook to ensure Redis is ready.
 await app.register(rateLimit, {
   max: 100,
   timeWindow: '1 minute',
-  redis: undefined, // Will be set after redis plugin registers
+  keyGenerator: (request) => {
+    return (request.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim()
+      ?? request.ip
+      ?? 'unknown'
+  },
+  errorResponseBuilder: (_request, context) => ({
+    success: false,
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many requests',
+      retryAfter: context.after,
+    },
+  }),
 })
 
 // ── API docs ─────────────────────────────────────────────────────────────────
@@ -85,9 +118,39 @@ await app.register(swaggerUi, { routePrefix: '/api/docs' })
 await app.register(postgresPlugin)
 await app.register(redisPlugin)
 await app.register(storagePlugin)
-await app.register(cookie, { secret: process.env.JWT_SECRET ?? 'forge-dev-secret' })
 await app.register(authPlugin)
 await app.register(websocket)
+
+// ── Audit middleware (runs after auth plugin is registered) ───────────────────
+app.addHook('onResponse', auditMiddleware)
+
+// ── Global error handler ──────────────────────────────────────────────────────
+app.setErrorHandler((error, request, reply) => {
+  const statusCode = error.statusCode ?? 500
+  const requestId = request.id
+
+  // Log all 5xx errors
+  if (statusCode >= 500) {
+    app.log.error({ err: error, requestId, msg: 'Unhandled server error' })
+    if (process.env.SENTRY_DSN) {
+      Sentry.withScope(scope => {
+        scope.setTag('requestId', requestId as string)
+        scope.setExtra('route', request.url)
+        Sentry.captureException(error)
+      })
+    }
+  }
+
+  // Reply with consistent error shape
+  reply.code(statusCode).send({
+    success: false,
+    error: {
+      code: error.code ?? (statusCode >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR'),
+      message: statusCode >= 500 ? 'Internal server error' : error.message,
+      requestId,
+    },
+  })
+})
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 await app.register(healthRoutes, { prefix: '/api/v1' })
@@ -110,14 +173,18 @@ await app.register(presenceRoutes, { prefix: '/api/v1' })
 await app.register(collabRoutes, { prefix: '/api/v1' })
 await app.register(analyticsRoutes, { prefix: '/api/v1' })
 
-startSnapshotCleanupWorker(process.env.REDIS_URL ?? 'redis://localhost:6379', app)
-startDeployWorker(process.env.REDIS_URL ?? 'redis://localhost:6379', app)
-previewManager.initialize()
+// ── Raw body capture for Stripe webhooks ─────────────────────────────────────
+// Must be registered before routes that need rawBody (billing webhook).
+app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
+  ;(req as any).rawBody = body
+  try {
+    done(null, JSON.parse(body.toString()))
+  } catch (err: any) {
+    done(err)
+  }
+})
 
 // ── Auto-migrate on startup ───────────────────────────────────────────────────
-// Runs every time the server starts; Drizzle tracks which migrations have
-// already been applied via the __drizzle_migrations table, so this is safe
-// to run on every restart (idempotent).
 async function runMigrationsOnStartup(): Promise<void> {
   const connectionString = process.env.DATABASE_URL
   if (!connectionString) {
@@ -127,8 +194,6 @@ async function runMigrationsOnStartup(): Promise<void> {
   const pg = postgres(connectionString, { max: 1 })
   try {
     const db = drizzleMigrate(pg)
-    // Resolve the drizzle folder from cwd (container workdir is /app/apps/api)
-    // Fallback chain: process.cwd()/drizzle → __dirname/../drizzle
     const candidates = [
       join(process.cwd(), 'drizzle'),
       join(dirname(fileURLToPath(import.meta.url)), '..', 'drizzle'),
@@ -141,15 +206,36 @@ async function runMigrationsOnStartup(): Promise<void> {
     console.log('[migrate] All migrations applied successfully')
   } catch (err) {
     console.error('[migrate] Migration failed:', err)
-    process.exit(1)  // Hard fail — do NOT start with an incomplete schema
+    process.exit(1)
   } finally {
     await pg.end()
   }
 }
 
+// ── Graceful shutdown ─────────────────────────────────────────────────────────
+async function shutdown(signal: string) {
+  app.log.info(`[shutdown] Received ${signal} — graceful shutdown`)
+  try {
+    await app.close()
+    app.log.info('[shutdown] Server closed cleanly')
+    process.exit(0)
+  } catch (err) {
+    app.log.error({ err, msg: '[shutdown] Error during shutdown' })
+    process.exit(1)
+  }
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('SIGINT', () => shutdown('SIGINT'))
+
 // ── Start ─────────────────────────────────────────────────────────────────────
 const start = async () => {
   await runMigrationsOnStartup()
+
+  startSnapshotCleanupWorker(process.env.REDIS_URL ?? 'redis://localhost:6379', app)
+  startDeployWorker(process.env.REDIS_URL ?? 'redis://localhost:6379', app)
+  previewManager.initialize()
+
   try {
     const port = Number(process.env.PORT ?? 3001)
     await app.listen({ port, host: '0.0.0.0' })

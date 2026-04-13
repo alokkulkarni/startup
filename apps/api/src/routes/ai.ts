@@ -81,9 +81,13 @@ export async function aiRoutes(app: FastifyInstance) {
         }
         // -1 means unlimited (enterprise tier)
         if (planLimit !== -1 && currentCount > planLimit) {
+          const ttl = await app.redis.ttl(`ratelimit:ai:${user.id}`)
+          const retryAfter = ttl > 0 ? ttl : RATE_LIMIT_TTL_SECONDS
           return reply
             .code(429)
+            .header('X-RateLimit-Limit', String(planLimit))
             .header('X-RateLimit-Remaining', '0')
+            .header('Retry-After', String(retryAfter))
             .send({
               success: false,
               error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Daily AI limit reached. Upgrade to Pro for unlimited.', limit: planLimit },
@@ -164,20 +168,23 @@ export async function aiRoutes(app: FastifyInstance) {
       res.setHeader('Connection', 'keep-alive')
       res.setHeader('X-Accel-Buffering', 'no')
 
-      const write = (data: object) => res.write(`data: ${JSON.stringify(data)}\n\n`)
+      const write = (data: object) => { try { res.write(`data: ${JSON.stringify(data)}\n\n`) } catch {} }
+
+      // ── Abort controller: cancel AI on client disconnect or 60s timeout ────
+      const abortController = new AbortController()
+      const streamTimeout = setTimeout(() => {
+        app.log.warn({ msg: '[AI] Stream timeout after 60s', projectId, userId: user.id })
+        abortController.abort()
+      }, 60_000)
+
+      // Cancel AI call if client disconnects
+      res.on('close', () => abortController.abort())
 
       let fullContent = ''
-      // Track files written incrementally during streaming
       const writtenDuringStream = new Set<string>()
       let snapshotTaken = false
 
       // ── Text-token batching ─────────────────────────────────────────────────
-      // The LLM streams one token at a time (~1–5 chars each). Sending a
-      // separate SSE event per token means 2,000–5,000 events for a typical
-      // response. Each event triggers a React setState + re-render on the
-      // client, which blocks the browser main thread and causes "Page
-      // Unresponsive". Batching flushes accumulated text every 80 ms (or when
-      // the buffer hits 150 chars), reducing client renders to ~15–25 total.
       let textBuffer = ''
       let textFlushTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -190,7 +197,10 @@ export async function aiRoutes(app: FastifyInstance) {
       }
 
       try {
-        for await (const chunk of streamAIResponse(messages, systemPrompt)) {
+        for await (const chunk of streamAIResponse(messages, systemPrompt, {
+          signal: abortController.signal,
+          logger: app.log as any,
+        })) {
           if (chunk.type === 'text' && chunk.text) {
             fullContent += chunk.text
 
@@ -309,12 +319,15 @@ export async function aiRoutes(app: FastifyInstance) {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'AI stream error'
+        app.log.error({ msg: '[AI] Stream error', error: message, projectId, userId: user.id })
         try {
           flushTextBuffer()
           write({ type: 'error', error: message })
           res.end()
         } catch { /* ignore */ }
         return
+      } finally {
+        clearTimeout(streamTimeout)
       }
 
       res.end()

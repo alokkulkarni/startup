@@ -1,12 +1,11 @@
 import {
-  pgTable, uuid, text, varchar, timestamp, boolean, integer, jsonb, index, uniqueIndex, unique
+  pgTable, uuid, text, varchar, timestamp, boolean, integer, jsonb, index, uniqueIndex, unique, numeric
 } from 'drizzle-orm/pg-core'
 import { relations } from 'drizzle-orm'
 
 // ── Users ────────────────────────────────────────────────────────────────────
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
-  keycloakId: text('keycloak_id').unique(), // nullable - for backward compat
   email: text('email').notNull().unique(),
   name: text('name').notNull(),
   avatarUrl: text('avatar_url'),
@@ -17,12 +16,14 @@ export const users = pgTable('users', {
   emailVerified: boolean('email_verified').notNull().default(false),
   onboardingCompleted: boolean('onboarding_completed').notNull().default(false),
   onboardingStep: integer('onboarding_step').notNull().default(0),
+  // AI usage budget tracking
+  aiTokensUsedThisMonth: integer('ai_tokens_used_this_month').notNull().default(0),
+  aiTokensResetAt: timestamp('ai_tokens_reset_at'),
   deletedAt: timestamp('deleted_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 }, t => ({
   emailIdx: uniqueIndex('users_email_idx').on(t.email),
-  keycloakIdx: uniqueIndex('users_keycloak_id_idx').on(t.keycloakId),
 }))
 
 // ── Workspaces ───────────────────────────────────────────────────────────────
@@ -327,4 +328,50 @@ export const analyticsEventsRelations = relations(analyticsEvents, ({ one }) => 
   workspace: one(workspaces, { fields: [analyticsEvents.workspaceId], references: [workspaces.id] }),
   project: one(projects, { fields: [analyticsEvents.projectId], references: [projects.id] }),
   user: one(users, { fields: [analyticsEvents.userId], references: [users.id] }),
+}))
+
+// ── Audit Logs ────────────────────────────────────────────────────────────────
+export const auditLogs = pgTable('audit_logs', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: text('action').notNull(),       // e.g. 'GET /api/v1/projects'
+  method: text('method').notNull(),
+  route: text('route').notNull(),
+  statusCode: integer('status_code').notNull(),
+  ip: text('ip'),
+  requestId: text('request_id'),
+  durationMs: integer('duration_ms'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => ({
+  userIdx: index('audit_logs_user_idx').on(t.userId),
+  createdIdx: index('audit_logs_created_idx').on(t.createdAt),
+}))
+
+export const auditLogsRelations = relations(auditLogs, ({ one }) => ({
+  user: one(users, { fields: [auditLogs.userId], references: [users.id] }),
+}))
+
+// ── Stripe Webhook Events (idempotency) ───────────────────────────────────────
+export const stripeWebhookEvents = pgTable('stripe_webhook_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  stripeEventId: text('stripe_event_id').notNull().unique(),
+  eventType: text('event_type').notNull(),
+  status: text('status').notNull().default('processed'), // 'processed' | 'failed'
+  errorMessage: text('error_message'),
+  processedAt: timestamp('processed_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => ({
+  eventIdIdx: uniqueIndex('stripe_webhook_events_event_id_idx').on(t.stripeEventId),
+}))
+
+// ── Password Reset Tokens ─────────────────────────────────────────────────────
+export const passwordResetTokens = pgTable('password_reset_tokens', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(), // SHA-256 of the raw token
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  usedAt: timestamp('used_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => ({
+  tokenHashIdx: uniqueIndex('password_reset_tokens_hash_idx').on(t.tokenHash),
+  userIdx: index('password_reset_tokens_user_idx').on(t.userId),
 }))

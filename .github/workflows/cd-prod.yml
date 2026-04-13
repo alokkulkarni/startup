@@ -35,28 +35,113 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION }}
-      - name: Run DB migrations
+
+      - name: Tag release
         run: |
-          aws ecs run-task \
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git tag "release-${{ inputs.image_tag }}"
+          git push origin "release-${{ inputs.image_tag }}"
+
+      - name: Run DB migrations
+        id: migrations
+        run: |
+          TASK_ARN=$(aws ecs run-task \
             --cluster forge-prod \
             --task-definition forge-migrate \
             --overrides '{"containerOverrides":[{"name":"migrate","environment":[{"name":"RUN_MIGRATIONS","value":"true"}]}]}' \
             --launch-type FARGATE \
-            --network-configuration "awsvpcConfiguration={subnets=[${{ secrets.SUBNET_IDS }}],securityGroups=[${{ secrets.SG_IDS }}]}"
+            --network-configuration "awsvpcConfiguration={subnets=[${{ secrets.SUBNET_IDS }}],securityGroups=[${{ secrets.SG_IDS }}],assignPublicIp=DISABLED}" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+          echo "task_arn=$TASK_ARN" >> $GITHUB_OUTPUT
+          echo "Waiting for migration task $TASK_ARN..."
+          aws ecs wait tasks-stopped \
+            --cluster forge-prod \
+            --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster forge-prod \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+          echo "Migration exit code: $EXIT_CODE"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Migration failed with exit code $EXIT_CODE — aborting deployment"
+            exit 1
+          fi
+          echo "Migrations completed successfully"
+
       - name: Deploy API to production
         run: |
-          aws ecs update-service --cluster forge-prod --service forge-api \
-            --force-new-deployment --region ${{ secrets.AWS_REGION }}
+          aws ecs update-service \
+            --cluster forge-prod \
+            --service forge-api \
+            --force-new-deployment \
+            --region ${{ secrets.AWS_REGION }}
+
       - name: Deploy Web to production
         run: |
-          aws ecs update-service --cluster forge-prod --service forge-web \
-            --force-new-deployment --region ${{ secrets.AWS_REGION }}
-      - name: Tag release
+          aws ecs update-service \
+            --cluster forge-prod \
+            --service forge-web \
+            --force-new-deployment \
+            --region ${{ secrets.AWS_REGION }}
+
+      - name: Wait for services to stabilize
         run: |
-          git tag "release-${{ inputs.image_tag }}"
-          git push origin "release-${{ inputs.image_tag }}"
+          echo "Waiting for API service..."
+          aws ecs wait services-stable \
+            --cluster forge-prod \
+            --services forge-api \
+            --region ${{ secrets.AWS_REGION }}
+          echo "Waiting for Web service..."
+          aws ecs wait services-stable \
+            --cluster forge-prod \
+            --services forge-web \
+            --region ${{ secrets.AWS_REGION }}
+
+      - name: Notify Slack — success
+        if: success()
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_DEPLOY_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "✅ *Production deploy succeeded* — `${{ inputs.image_tag }}`",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "✅ *Production deploy succeeded*\n*Tag:* `${{ inputs.image_tag }}`\n*Deployed by:* ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
+
+      - name: Notify Slack — failure
+        if: failure()
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_DEPLOY_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "🚨 *Production deploy FAILED* — `${{ inputs.image_tag }}`",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "🚨 *Production deploy FAILED*\n*Tag:* `${{ inputs.image_tag }}`\n*Actor:* ${{ github.actor }}\n*Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"
+                  }
+                }
+              ]
+            }

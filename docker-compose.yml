@@ -10,19 +10,22 @@ volumes:
   postgres_data:
   redis_data:
   minio_data:
+  traefik_certs:
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   # ── Docker socket proxy ──────────────────────────────────────────────────
-  # Safely exposes only the Docker API endpoints Traefik needs (containers +
-  # networks), without giving Traefik direct access to the host socket.
-  # The custom HAProxy template strips old /v1.24/ API version prefixes so
-  # Docker Desktop (min API v1.44) accepts Traefik's requests.
   socket-proxy:
     image: tecnativa/docker-socket-proxy:latest
     container_name: forge_socket_proxy
     restart: unless-stopped
+    logging: *default-logging
     environment:
-      # Allow Traefik to read Docker state (read-only — POST: 0 blocks writes)
       CONTAINERS: 1
       NETWORKS: 1
       EVENTS: 1
@@ -36,20 +39,22 @@ services:
     networks:
       - forge_network
 
-  # ── Traefik reverse proxy (file provider + Docker provider for previews) ──
+  # ── Traefik reverse proxy ─────────────────────────────────────────────────
   traefik:
     image: traefik:v3.3
     container_name: forge_traefik
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       - socket-proxy
     ports:
       - "80:80"
       - "443:443"
-      - "8080:8080"   # Traefik dashboard
+      - "8080:8080"
     volumes:
       - ./infra/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./infra/traefik/routes.yml:/etc/traefik/routes.yml:ro
+      - traefik_certs:/etc/traefik/certs
     networks:
       - forge_network
     healthcheck:
@@ -63,6 +68,7 @@ services:
     image: postgres:16-alpine
     container_name: forge_postgres
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: forge
       POSTGRES_PASSWORD: forge
@@ -74,6 +80,10 @@ services:
       - "5432:5432"
     networks:
       - forge_network
+    deploy:
+      resources:
+        limits:
+          memory: 2g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U forge -d forge"]
       interval: 10s
@@ -85,6 +95,7 @@ services:
     image: redis:7-alpine
     container_name: forge_redis
     restart: unless-stopped
+    logging: *default-logging
     command: redis-server /etc/redis/redis.conf
     volumes:
       - redis_data:/data
@@ -93,6 +104,10 @@ services:
       - "6379:6379"
     networks:
       - forge_network
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -104,17 +119,22 @@ services:
     image: minio/minio:latest
     container_name: forge_minio
     restart: unless-stopped
+    logging: *default-logging
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     volumes:
       - minio_data:/data
     ports:
       - "9000:9000"
-      - "9001:9001"    # MinIO Console
+      - "9001:9001"
     networks:
       - forge_network
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 30s
@@ -143,6 +163,7 @@ services:
       target: development
     container_name: forge_api
     restart: unless-stopped
+    logging: *default-logging
     environment:
       NODE_ENV: development
       PORT: 3001
@@ -151,14 +172,17 @@ services:
       MINIO_ENDPOINT: minio
       MINIO_PORT: "9000"
       MINIO_USE_SSL: "false"
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
-      JWT_SECRET: ${JWT_SECRET:-forge-dev-secret-change-in-production}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      # Auth.js shared secret — must match AUTH_SECRET in web container
+      AUTH_SECRET: ${AUTH_SECRET:-forge-dev-secret-change-in-production}
+      # Legacy fallback
+      JWT_SECRET: ${AUTH_SECRET:-forge-dev-secret-change-in-production}
       FORGE_ENCRYPTION_KEY: ${FORGE_ENCRYPTION_KEY:-}
-      # GitHub OAuth App #1 — code integration (push/pull/import via API)
+      # GitHub OAuth App #1 — code integration
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
-      # Social login OAuth (separate from code-integration GITHUB_CLIENT_ID in apps/api/.env)
+      # Social login OAuth (used by Auth.js providers)
       GITHUB_LOGIN_CLIENT_ID: ${GITHUB_LOGIN_CLIENT_ID:-}
       GITHUB_LOGIN_CLIENT_SECRET: ${GITHUB_LOGIN_CLIENT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
@@ -168,15 +192,19 @@ services:
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM_DOMAIN: ${EMAIL_FROM_DOMAIN:-forge.ai}
       # ── Captcha (Cloudflare Turnstile) ────────────────────────────────────
-      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-1x0000000000000000000000000000000AA}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
       # ── AWS Bedrock (primary AI provider) ─────────────────────────────────
-      # Set these in .env — the container cannot reach the host ~/.aws directory
       AWS_REGION: ${AWS_REGION:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
       AWS_ROLE_ARN: ${AWS_ROLE_ARN:-}
       AWS_PROFILE: ${AWS_PROFILE:-}
+      # ── AI Model IDs (configurable) ────────────────────────────────────────
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-anthropic.claude-3-5-sonnet-20241022-v2:0}
+      ANTHROPIC_MODEL_ID: ${ANTHROPIC_MODEL_ID:-claude-3-5-sonnet-20241022}
+      GEMINI_MODEL_ID: ${GEMINI_MODEL_ID:-gemini-2.0-flash}
+      OPENAI_MODEL_ID: ${OPENAI_MODEL_ID:-gpt-4o}
       # ── AI Fallback Chain ──────────────────────────────────────────────────
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -186,19 +214,20 @@ services:
       FORGE_NETLIFY_API_KEY: ${FORGE_NETLIFY_API_KEY:-}
       FORGE_CF_API_TOKEN: ${FORGE_CF_API_TOKEN:-}
       FORGE_CF_ACCOUNT_ID: ${FORGE_CF_ACCOUNT_ID:-}
-      # ── Preview containers (Traefik subdomain routing — no host port binding) ──
+      # ── Preview containers ─────────────────────────────────────────────────
       TRAEFIK_NETWORK: forge_forge_network
       PREVIEW_DOMAIN: localhost
-      # ── Rate limit bypass (comma-separated emails that skip daily AI limits) ──
+      # ── Rate limit bypass ─────────────────────────────────────────────────
       RATE_LIMIT_BYPASS_EMAILS: ${RATE_LIMIT_BYPASS_EMAILS:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      # ── Monitoring ────────────────────────────────────────────────────────
+      SENTRY_DSN: ${SENTRY_DSN:-}
     volumes:
       - ./apps/api:/app/apps/api
       - ./packages:/app/packages
       - /app/apps/api/node_modules
       - /app/node_modules
-      # Mount host AWS credentials so the container can use named profiles / SSO
       - ${HOME}/.aws:/root/.aws:ro
-      # Docker socket — required for spinning up per-project preview containers
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       postgres:
@@ -207,6 +236,11 @@ services:
         condition: service_healthy
     networks:
       - forge_network
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: '0.5'
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/v1/health > /dev/null 2>&1 || exit 1"]
       interval: 15s
@@ -222,16 +256,30 @@ services:
       target: development
     container_name: forge_web
     restart: unless-stopped
+    logging: *default-logging
     environment:
       NODE_ENV: development
       NEXT_PUBLIC_API_URL: http://localhost/api
-      # Stripe publishable price IDs (set these to real Stripe price IDs when configuring billing)
+      # Auth.js — must match api container
+      AUTH_SECRET: ${AUTH_SECRET:-forge-dev-secret-change-in-production}
+      NEXTAUTH_URL: http://localhost
+      # Auth.js OAuth providers
+      GITHUB_LOGIN_CLIENT_ID: ${GITHUB_LOGIN_CLIENT_ID:-}
+      GITHUB_LOGIN_CLIENT_SECRET: ${GITHUB_LOGIN_CLIENT_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # Internal API URL (server-side Next.js → API)
+      API_URL: http://forge_api:3001/api
+      # Stripe
       NEXT_PUBLIC_STRIPE_PRO_MONTHLY_PRICE_ID: ${STRIPE_PRO_MONTHLY_PRICE_ID:-price_pro_monthly}
       NEXT_PUBLIC_STRIPE_PRO_YEARLY_PRICE_ID: ${STRIPE_PRO_YEARLY_PRICE_ID:-price_pro_yearly}
       NEXT_PUBLIC_STRIPE_TEAM_MONTHLY_PRICE_ID: ${STRIPE_TEAM_MONTHLY_PRICE_ID:-price_team_monthly}
       NEXT_PUBLIC_STRIPE_TEAM_YEARLY_PRICE_ID: ${STRIPE_TEAM_YEARLY_PRICE_ID:-price_team_yearly}
-      # ── Captcha (Cloudflare Turnstile) ────────────────────────────────────
+      # Captcha
       NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-1x00000000000000000000AA}
+      # Monitoring
+      NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
     volumes:
       - ./apps/web:/app/apps/web
       - ./packages:/app/packages
@@ -240,6 +288,11 @@ services:
       - /app/node_modules
     networks:
       - forge_network
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: '0.5'
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000 > /dev/null 2>&1 || exit 1"]
       interval: 15s

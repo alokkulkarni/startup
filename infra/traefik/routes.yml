@@ -1,26 +1,98 @@
 http:
+  # ── Middlewares ────────────────────────────────────────────────────────────
+
+  middlewares:
+    # Security headers applied to all responses
+    security-headers:
+      headers:
+        frameDeny: true
+        contentTypeNosniff: true
+        browserXssFilter: true
+        referrerPolicy: strict-origin-when-cross-origin
+        forceSTSHeader: true
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        stsPreload: true
+        customResponseHeaders:
+          X-Permitted-Cross-Domain-Policies: "none"
+          Permissions-Policy: "camera=(), microphone=(), geolocation=()"
+
+    # Gzip / Brotli compression
+    compress:
+      compress: {}
+
+    # Rate limit for API routes (backup to Fastify's built-in limiter)
+    api-rate-limit:
+      rateLimit:
+        average: 100
+        burst: 50
+
+  # ── Routers ───────────────────────────────────────────────────────────────
+
   routers:
-    # API: all /api/* requests → forge_api on port 3001
+    # API: /api/* → forge_api:3001
     api:
-      rule: "Host(`localhost`) && PathPrefix(`/api`)"
+      rule: "PathPrefix(`/api`)"
       service: api
       entryPoints:
-        - web
+        - websecure
+      middlewares:
+        - security-headers
+        - compress
+      tls:
+        certResolver: letsencrypt
 
-    # Web: all other requests → forge_web on port 3000
-    web:
-      rule: "Host(`localhost`)"
+    # Auth.js: /api/auth/* — handled by Next.js web (must match before /api catch-all)
+    # This router has higher priority so Auth.js OAuth callbacks reach Next.js.
+    authjs:
+      rule: "PathPrefix(`/api/auth`)"
       service: web
       entryPoints:
-        - web
+        - websecure
+      priority: 20
+      middlewares:
+        - security-headers
+      tls:
+        certResolver: letsencrypt
+
+    # Web: all other requests → forge_web:3000
+    web:
+      rule: "PathPrefix(`/`)"
+      service: web
+      entryPoints:
+        - websecure
+      middlewares:
+        - security-headers
+        - compress
+      tls:
+        certResolver: letsencrypt
+
+    # Traefik dashboard (accessible only on internal port with basic auth in prod)
+    dashboard:
+      rule: "Host(`traefik.localhost`) && PathPrefix(`/`)"
+      service: api@internal
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+
+  # ── Services ──────────────────────────────────────────────────────────────
 
   services:
     api:
       loadBalancer:
         servers:
           - url: "http://forge_api:3001"
+        healthCheck:
+          path: /api/v1/health
+          interval: 15s
+          timeout: 5s
 
     web:
       loadBalancer:
         servers:
           - url: "http://forge_web:3000"
+        healthCheck:
+          path: /
+          interval: 15s
+          timeout: 5s
